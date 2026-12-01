@@ -8,7 +8,7 @@ from typing import Dict, NamedTuple
 
 import networkx as nx
 
-from crafterlib import GameCraftingData
+from crafterlib import GameCraftingData, ItemGraph
 
 
 class CraftingPlan(NamedTuple):
@@ -42,6 +42,8 @@ def make_crafting_plan(game_data: GameCraftingData,
         23
     """
     graph = game_data.item_graph.graph
+    selected_graph = ItemGraph()
+    selected_recipes = {}
     required: Dict[str, float] = {}
     nodes = set()
 
@@ -56,16 +58,52 @@ def make_crafting_plan(game_data: GameCraftingData,
             continue
 
         required[item] = required.get(item, 0) + amount
-        nodes.add(item)
-        nodes.update(nx.ancestors(graph, item))
 
-    if not nodes:
-        return CraftingPlan({}, {})
+    # Helper function to help against cyclical graphs
+    def check_if_cyclical(game_data, graph, item):
+        if item in nodes:
+            return
+
+        nodes.add(item)
+        selected_graph.graph.add_node(item)
+
+        recipes = game_data.get_recipes_for_item(item)
+
+        for recipe in recipes:
+            candidate_graph = selected_graph.graph.copy()
+            is_cyclical = False
+            product_amount = recipe.products[item]
+
+            for ingredient, amount in recipe.ingredients.items():
+                if ingredient in candidate_graph and nx.has_path(candidate_graph, item, ingredient):
+                    is_cyclical = True
+                    break
+
+                candidate_graph.add_edge(ingredient, item, weight=amount / product_amount)
+
+            if is_cyclical:
+                continue
+
+            selected_recipes[item] = recipe
+            
+            selected_graph.graph.clear()
+            selected_graph.graph.add_nodes_from(candidate_graph.nodes(data=True))
+            selected_graph.graph.add_edges_from(candidate_graph.edges(data=True))
+            
+            for ingredient in recipe.ingredients:
+                check_if_cyclical(game_data, graph, ingredient)
+
+            break
+    
+    for item in required:
+        check_if_cyclical(game_data, graph, item)
+
+    if not required:
+        return CraftingPlan({},{})
 
     # Order the graph topologically so prerequisites appear before
     # the items that depend on them.
-    subgraph = graph.subgraph(nodes)
-    ordered_items = list(nx.topological_sort(subgraph))
+    ordered_items = list(nx.topological_sort(selected_graph.graph))
 
     ingredients: Dict[str, float] = {}
     leftovers: Dict[str, float] = {}
@@ -78,10 +116,9 @@ def make_crafting_plan(game_data: GameCraftingData,
         if required_amount == 0:
             continue
 
-        recipes = game_data.get_recipes_for_item(item)
+        recipe = selected_recipes.get(item)
 
-        if recipes:
-            recipe = recipes[0]
+        if recipe:
             product_amount = recipe.products[item]
             num_crafts = math.ceil(required_amount / product_amount)
             actual_amount = num_crafts * product_amount
